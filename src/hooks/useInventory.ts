@@ -1,154 +1,390 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
-import { InventoryItem, Category, Condition, Status } from '@/types/inventory';
-import api from '@/lib/api';
-import { exportToCSV } from '@/lib/utils';
+import { useState, useCallback, useMemo, useEffect } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import axios from "axios";
+import { toast } from "sonner";
+import {
+  CATEGORIES,
+  CONDITIONS,
+  Category,
+  Condition,
+  InventoryApiRecord,
+  InventoryItem,
+  STATUSES,
+  Status,
+} from "@/types/inventory";
+import api, {
+  ADMIN_SESSION_EXPIRED_EVENT,
+  clearAdminToken,
+  getAdminToken,
+  setAdminToken,
+} from "@/lib/api";
+import {
+  ExportMode,
+  buildInventoryImageUrl,
+  exportToCSV,
+} from "@/lib/utils";
+
+const INVENTORY_QUERY_KEY = ["inventories"] as const;
+
+function normalizeCategory(raw?: string | null): Category {
+  const found = CATEGORIES.find((c) => c === raw);
+  return found ?? "Non Elektronik Lainnya";
+}
+
+function normalizeCondition(raw?: string | null): Condition {
+  const found = CONDITIONS.find((c) => c === raw);
+  return found ?? "Baik";
+}
+
+function normalizeStatus(raw?: string | null): Status {
+  const found = STATUSES.find((s) => s === raw);
+  return found ?? "Ada";
+}
+
+function mapApiRecord(item: InventoryApiRecord): InventoryItem {
+  const parsedQty = Number(item.jumlah);
+  return {
+    id: String(item.id),
+    nomorBarang: String(item.nomor_barang || "-"),
+    namaBarang: String(item.nama_barang || "Tanpa Nama"),
+    kategori: normalizeCategory(item.kategori),
+    subKategori: String(item.sub_kategori || "Lainnya"),
+    jumlah: Number.isFinite(parsedQty) && parsedQty >= 0 ? parsedQty : 0,
+    satuan: String(item.satuan || "Pcs"),
+    kondisi: normalizeCondition(item.kondisi),
+    status: normalizeStatus(item.status),
+    imageUrl: buildInventoryImageUrl(item.image_url),
+    createdAt: String(item.created_at || ""),
+    updatedAt: String(item.updated_at || ""),
+  };
+}
+
+function getErrorMessage(err: unknown, fallback: string): string {
+  if (axios.isAxiosError<{ message?: string }>(err)) {
+    if (err.response?.status === 413) {
+      return "Ukuran file terlalu besar untuk server (maksimal 4 MB).";
+    }
+    if (err.response?.status === 429) {
+      return "Terlalu banyak percobaan. Tunggu sebentar lalu coba lagi.";
+    }
+    if (err.response?.data?.message) {
+      return err.response.data.message;
+    }
+    if (err.code === "ERR_NETWORK") {
+      return "Tidak dapat terhubung ke server inventaris. Periksa koneksi atau jalankan server Backend.";
+    }
+  }
+  return fallback;
+}
+
+async function fetchInventoriesFromApi(): Promise<InventoryItem[]> {
+  const response = await api.get<InventoryApiRecord[]>("/inventories");
+  const list = Array.isArray(response.data) ? response.data : [];
+  return list.map(mapApiRecord);
+}
+
+export interface AdminLoginResult {
+  ok: boolean;
+  error?: string;
+}
 
 export const useInventory = () => {
-  const [items, setItems] = useState<InventoryItem[]>([]);
-  const [isLoading, setIsLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  
-  // Admin Control State
-  const [isAdmin, setIsAdmin] = useState(false);
+  const queryClient = useQueryClient();
 
-  // State Filtering & Sorting
-  const [searchQuery, setSearchQuery] = useState('');
-  const [categoryFilter, setCategoryFilter] = useState<Category | 'all'>('all');
-  const [subCategoryFilter, setSubCategoryFilter] = useState<string | 'all'>('all');
-  const [statusFilter, setStatusFilter] = useState<Status | 'all'>('all');
-  const [conditionFilter, setConditionFilter] = useState<Condition | 'all'>('all');
-  const [sortBy, setSortBy] = useState<'newest' | 'oldest'>('newest');
+  const [isAdmin, setIsAdmin] = useState<boolean>(() => Boolean(getAdminToken()));
+  const [isMutating, setIsMutating] = useState(false);
 
-  const fetchItems = useCallback(async () => {
-    setIsLoading(true);
-    try {
-      const response = await api.get('/inventories');
-      const mappedData: InventoryItem[] = response.data.map((item: any) => ({
-        id: item.id.toString(),
-        nomorBarang: item.nomor_barang || '-',
-        namaBarang: item.nama_barang || 'Tanpa Nama',
-        kategori: item.kategori,
-        subKategori: item.sub_kategori,
-        jumlah: item.jumlah,
-        satuan: item.satuan,
-        kondisi: item.kondisi,
-        status: item.status,
-        // Path mengarah ke folder publik di CWP Mas Abim
-        imageUrl: item.image_url 
-          ? `https://api.zaza.my.id/inventory_images/${item.image_url}` 
-          : undefined,
-        createdAt: item.created_at,
-        updatedAt: item.updated_at,
-      }));
-      setItems(mappedData);
-      setError(null);
-    } catch (err) {
-      console.error('Gagal ambil data:', err);
-      setError('Gagal mengambil data inventory.');
-    } finally {
-      setIsLoading(false);
-    }
-  }, []);
+  // Filter & Sort State
+  const [searchQuery, setSearchQuery] = useState("");
+  const [categoryFilter, setCategoryFilterState] = useState<Category | "all">(
+    "all"
+  );
+  const [subCategoryFilter, setSubCategoryFilter] = useState<string | "all">(
+    "all"
+  );
+  const [statusFilter, setStatusFilter] = useState<Status | "all">("all");
+  const [conditionFilter, setConditionFilter] = useState<Condition | "all">(
+    "all"
+  );
+  const [sortBy, setSortBy] = useState<"newest" | "oldest">("newest");
 
+  // Listen for 401 session expiration events from Axios interceptor
   useEffect(() => {
-    fetchItems();
-  }, [fetchItems]);
+    const handleExpired = () => {
+      setIsAdmin(false);
+      toast.error("Sesi Admin berakhir. Silakan buka kembali Admin Control.");
+    };
 
-  // Logic Admin - Password default E-MAILKOMP
-  const loginAsAdmin = useCallback((password: string) => {
-    if (password === 'SekreEM_Periode2026') {
-      setIsAdmin(true);
-      return true;
-    }
-    return false;
+    window.addEventListener(ADMIN_SESSION_EXPIRED_EVENT, handleExpired);
+    return () => {
+      window.removeEventListener(ADMIN_SESSION_EXPIRED_EVENT, handleExpired);
+    };
   }, []);
 
-  const logoutAdmin = useCallback(() => {
-    setIsAdmin(false);
-  }, []);
-
-  // CRUD Actions dengan dukungan FormData (Upload File/Video)
-  const addItem = useCallback(async (formData: FormData) => {
-    if (!isAdmin) return;
-    setIsLoading(true);
-    try {
-      const response = await api.post('/inventories', formData, {
-        headers: { 'Content-Type': 'multipart/form-data' }
-      });
-      await fetchItems();
-      return response.data;
-    } catch (err) {
-      console.error('Gagal tambah item:', err);
-      throw err;
-    } finally {
-      setIsLoading(false);
-    }
-  }, [fetchItems, isAdmin]);
-
-  const updateItem = useCallback(async (id: string, formData: FormData) => {
-    if (!isAdmin) return;
-    setIsLoading(true);
-    try {
-      // Laravel butuh spoofing _method PUT kalau kirim file via POST
-      if (!formData.has('_method')) {
-        formData.append('_method', 'PUT');
+  // Verify existing Sanctum token on initial mount
+  useEffect(() => {
+    const token = getAdminToken();
+    if (!token) return;
+    let active = true;
+    api.get("/admin/check").catch(() => {
+      if (active) {
+        clearAdminToken();
+        setIsAdmin(false);
       }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
-      await api.post(`/inventories/${id}`, formData, {
-        headers: { 'Content-Type': 'multipart/form-data' }
-      });
-      await fetchItems(); 
-    } catch (err) {
-      console.error('Gagal update item:', err);
-    } finally {
-      setIsLoading(false);
-    }
-  }, [fetchItems, isAdmin]);
+  const {
+    data: items = [],
+    isLoading,
+    isFetching,
+    error: queryError,
+    refetch,
+  } = useQuery<InventoryItem[]>({
+    queryKey: INVENTORY_QUERY_KEY,
+    queryFn: fetchInventoriesFromApi,
+    staleTime: 60 * 1000,
+    gcTime: 10 * 60 * 1000,
+    refetchOnWindowFocus: false,
+    retry: 1,
+  });
 
-  const deleteItem = useCallback(async (id: string) => {
-    if (!isAdmin) return;
+  const error = queryError
+    ? getErrorMessage(queryError, "Gagal mengambil data inventaris.")
+    : null;
+
+  const setCategoryFilter = useCallback((cat: Category | "all") => {
+    setCategoryFilterState(cat);
+    setSubCategoryFilter("all");
+  }, []);
+
+  const resetFilters = useCallback(() => {
+    setSearchQuery("");
+    setCategoryFilterState("all");
+    setSubCategoryFilter("all");
+    setStatusFilter("all");
+    setConditionFilter("all");
+  }, []);
+
+  const hasActiveFilters = useMemo(
+    () =>
+      searchQuery.trim() !== "" ||
+      categoryFilter !== "all" ||
+      subCategoryFilter !== "all" ||
+      statusFilter !== "all" ||
+      conditionFilter !== "all",
+    [
+      searchQuery,
+      categoryFilter,
+      subCategoryFilter,
+      statusFilter,
+      conditionFilter,
+    ]
+  );
+
+  const loginAsAdmin = useCallback(
+    async (password: string): Promise<AdminLoginResult> => {
+      try {
+        const res = await api.post<{ access_token?: string }>(
+          "/admin/login",
+          { password }
+        );
+        const token = res.data?.access_token;
+        if (!token) {
+          return { ok: false, error: "Token otentikasi tidak diterima." };
+        }
+        setAdminToken(token);
+        setIsAdmin(true);
+        toast.success(
+          "Mode Admin aktif! Anda dapat menambah, edit, dan hapus data."
+        );
+        return { ok: true };
+      } catch (err: unknown) {
+        const msg = getErrorMessage(err, "Password admin salah.");
+        return { ok: false, error: msg };
+      }
+    },
+    []
+  );
+
+  const logoutAdmin = useCallback(async () => {
+    const token = getAdminToken();
     try {
-      await api.post(`/inventories/${id}`, {
-        _method: 'DELETE'
-      }); 
-      setItems(prev => prev.filter(item => item.id !== id));
-    } catch (err) {
-      console.error("Gagal hapus:", err);
+      if (token) {
+        await api.post("/admin/logout");
+      }
+    } catch {
+      // Clear local token even if remote revoke fails
+    } finally {
+      clearAdminToken();
+      setIsAdmin(false);
+      toast.info("Mode Admin dinonaktifkan.");
     }
-  }, [isAdmin]);
+  }, []);
 
-  // Logic Filter & Sort
+  const refreshItems = useCallback(async () => {
+    const res = await refetch();
+    if (res.isError) {
+      toast.error(
+        getErrorMessage(res.error, "Gagal menyegarkan data inventaris.")
+      );
+    } else {
+      toast.success("Data inventaris diperbarui.");
+    }
+  }, [refetch]);
+
+  const addItem = useCallback(
+    async (formData: FormData) => {
+      if (!isAdmin) {
+        toast.error("Aktifkan Admin Control terlebih dahulu.");
+        return;
+      }
+      setIsMutating(true);
+      try {
+        const response = await api.post("/inventories", formData, {
+          headers: { "Content-Type": "multipart/form-data" },
+        });
+        await queryClient.invalidateQueries({ queryKey: INVENTORY_QUERY_KEY });
+        toast.success("Barang baru berhasil ditambahkan ke inventaris! ✨");
+        return response.data;
+      } catch (err: unknown) {
+        const msg = getErrorMessage(err, "Gagal menambah barang inventaris.");
+        console.error("[useInventory] addItem failed:", err);
+        toast.error(msg);
+        throw err;
+      } finally {
+        setIsMutating(false);
+      }
+    },
+    [isAdmin, queryClient]
+  );
+
+  const updateItem = useCallback(
+    async (id: string, formData: FormData) => {
+      if (!isAdmin) {
+        toast.error("Aktifkan Admin Control terlebih dahulu.");
+        return;
+      }
+      setIsMutating(true);
+      try {
+        if (!formData.has("_method")) {
+          formData.append("_method", "PUT");
+        }
+        await api.post(`/inventories/${id}`, formData, {
+          headers: { "Content-Type": "multipart/form-data" },
+        });
+        await queryClient.invalidateQueries({ queryKey: INVENTORY_QUERY_KEY });
+        toast.success("Perubahan data barang berhasil disimpan!");
+      } catch (err: unknown) {
+        const msg = getErrorMessage(err, "Gagal memperbarui barang inventaris.");
+        console.error("[useInventory] updateItem failed:", err);
+        toast.error(msg);
+        throw err;
+      } finally {
+        setIsMutating(false);
+      }
+    },
+    [isAdmin, queryClient]
+  );
+
+  const deleteItem = useCallback(
+    async (id: string) => {
+      if (!isAdmin) {
+        toast.error("Aktifkan Admin Control terlebih dahulu.");
+        return;
+      }
+      setIsMutating(true);
+      try {
+        await api.delete(`/inventories/${id}`);
+        queryClient.setQueryData<InventoryItem[]>(INVENTORY_QUERY_KEY, (old) =>
+          (old ?? []).filter((item) => item.id !== id)
+        );
+        await queryClient.invalidateQueries({ queryKey: INVENTORY_QUERY_KEY });
+        toast.success("Barang berhasil dihapus dari inventaris.");
+      } catch (err: unknown) {
+        const msg = getErrorMessage(err, "Gagal menghapus barang inventaris.");
+        console.error("[useInventory] deleteItem failed:", err);
+        toast.error(msg);
+        throw err;
+      } finally {
+        setIsMutating(false);
+      }
+    },
+    [isAdmin, queryClient]
+  );
+
   const filteredItems = useMemo(() => {
-    let result = items.filter(item => {
-      const safeNama = (item.namaBarang || '').toLowerCase();
-      const safeNomor = (item.nomorBarang || '').toLowerCase();
-      const safeSearch = searchQuery.toLowerCase();
-      
-      const matchesSearch = safeNama.includes(safeSearch) || safeNomor.includes(safeSearch);
-      const matchesCategory = categoryFilter === 'all' || item.kategori === categoryFilter;
-      const matchesSubCategory = subCategoryFilter === 'all' || item.subKategori === subCategoryFilter;
-      const matchesStatus = statusFilter === 'all' || item.status === statusFilter;
-      const matchesCondition = conditionFilter === 'all' || item.kondisi === conditionFilter;
-      
-      return matchesSearch && matchesCategory && matchesSubCategory && matchesStatus && matchesCondition;
+    const safeSearch = searchQuery.trim().toLowerCase();
+
+    const result = items.filter((item) => {
+      const safeNama = item.namaBarang.toLowerCase();
+      const safeNomor = item.nomorBarang.toLowerCase();
+      const safeSub = item.subKategori.toLowerCase();
+
+      const matchesSearch =
+        !safeSearch ||
+        safeNama.includes(safeSearch) ||
+        safeNomor.includes(safeSearch) ||
+        safeSub.includes(safeSearch);
+      const matchesCategory =
+        categoryFilter === "all" || item.kategori === categoryFilter;
+      const matchesSubCategory =
+        subCategoryFilter === "all" || item.subKategori === subCategoryFilter;
+      const matchesStatus =
+        statusFilter === "all" || item.status === statusFilter;
+      const matchesCondition =
+        conditionFilter === "all" || item.kondisi === conditionFilter;
+
+      return (
+        matchesSearch &&
+        matchesCategory &&
+        matchesSubCategory &&
+        matchesStatus &&
+        matchesCondition
+      );
     });
 
     return result.sort((a, b) => {
-      const dateA = new Date(a.updatedAt || 0).getTime();
-      const dateB = new Date(b.updatedAt || 0).getTime();
-      return sortBy === 'newest' ? dateB - dateA : dateA - dateB;
+      const timeA = new Date(a.updatedAt || 0).getTime() || 0;
+      const timeB = new Date(b.updatedAt || 0).getTime() || 0;
+      return sortBy === "newest" ? timeB - timeA : timeA - timeB;
     });
-  }, [items, searchQuery, categoryFilter, subCategoryFilter, statusFilter, conditionFilter, sortBy]);
+  }, [
+    items,
+    searchQuery,
+    categoryFilter,
+    subCategoryFilter,
+    statusFilter,
+    conditionFilter,
+    sortBy,
+  ]);
 
-  // Handler Export - Sekarang menerima parameter selectedColumns dari Modal Index.tsx
-  const handleExport = useCallback((selectedColumns?: string[]) => {
-    exportToCSV(filteredItems, 'Data_Inventaris_Sekre', selectedColumns);
-  }, [filteredItems]);
+  const handleExport = useCallback(
+    (selectedColumns?: string[], mode: ExportMode = "expanded") => {
+      const result = exportToCSV(
+        filteredItems,
+        "Data_Inventaris_Sekre",
+        selectedColumns,
+        mode
+      );
+      if (result.ok) {
+        toast.success(result.message);
+      } else {
+        toast.error(result.message);
+      }
+    },
+    [filteredItems]
+  );
 
   return {
     items: filteredItems,
     allItems: items,
-    isLoading,
+    isLoading: isLoading && items.length === 0,
+    isFetching,
+    isMutating,
     error,
     searchQuery,
     setSearchQuery,
@@ -160,15 +396,17 @@ export const useInventory = () => {
     setStatusFilter,
     conditionFilter,
     setConditionFilter,
-    sortBy, 
+    sortBy,
     setSortBy,
+    hasActiveFilters,
+    resetFilters,
     isAdmin,
     loginAsAdmin,
     logoutAdmin,
     addItem,
     updateItem,
     deleteItem,
-    refreshItems: fetchItems,
-    exportData: handleExport, // Fungsi yang dipanggil di tombol modal Index.tsx
+    refreshItems,
+    exportData: handleExport,
   };
 };
