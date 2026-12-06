@@ -26,7 +26,7 @@ export function buildWhatsAppUrl(phone: string, message?: string): string {
   return `https://wa.me/${cleanPhone}?text=${encodeURIComponent(message)}`;
 }
 
-export const DEFAULT_API_BASE = "https://api.zaza.my.id/api";
+export const DEFAULT_API_BASE = "https://inventaris-sekre-887t.vercel.app/api";
 
 export const API_BASE_URL = (
   import.meta.env.VITE_API_URL || DEFAULT_API_BASE
